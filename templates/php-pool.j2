@@ -372,3 +372,4 @@ php_admin_value[memory_limit] = {{ php_ram }}M
 catch_workers_output = yes
 listen.allowed_clients = 127.0.0.1
 request_terminate_timeout = 400
+php_admin_value[zend.assertions] = {% if env == 'Live' %}0{% else %}1{% endif %}
