@@ -1,24 +1,62 @@
 ---
+- name: Check the deploy user's name fits the 32-character limit
+  ansible.builtin.assert:
+    that: deploy_user | length <= 32
+    fail_msg: "Deploy user name {{ deploy_user }} is longer than 32 characters."
+  when: deploy_user != run_as_user
+  tags: site-user
+
+# With a separate deploy user, the git deploy key belongs to it instead.
+# Turning this off doesn't remove an existing key; site-gitea does that.
 - name: Create the run_as_user
   user:
     name: "{{ run_as_user }}"
     shell: /usr/sbin/nologin
-    generate_ssh_key: yes
+    generate_ssh_key: "{{ deploy_user == run_as_user }}"
     ssh_key_file: .ssh/id_ed25519
     ssh_key_type: ed25519
     home: "/home/{{ run_as_user }}"
+  tags: site-user
+
+# The deploy user owns the site's code; run_as_user (PHP) can only read it.
+# It gets a login shell so staff can "sudo -iu" to it for git work.
+- name: Create the deploy user
+  user:
+    name: "{{ deploy_user }}"
+    shell: /bin/bash
+    generate_ssh_key: yes
+    ssh_key_file: .ssh/id_ed25519
+    ssh_key_type: ed25519
+    home: "/home/{{ deploy_user }}"
+  when: deploy_user != run_as_user
+  tags: site-user
+
+# PHP must not be able to write here (.bashrc, .gitconfig, .ssh), or it
+# could get code run as the deploy user. Staff read it via the group.
+- name: Keep the deploy user's home private
+  file:
+    path: "/home/{{ deploy_user }}"
+    state: directory
+    owner: "{{ deploy_user }}"
+    group: "{{ deploy_user }}"
+    mode: "0750"
+  when: deploy_user != run_as_user
   tags: site-user
 
 - name: Get users to add to the new group
   set_fact:
     userlist: "{{ userlist|default([]) + [ item.value.name ] }}"
   with_dict: "{{ users }}"
+  loop_control:
+    label: "{{ item.value.name }}"
   tags: site-user
 
 - name: Add additional staff to the above userlist
   set_fact:
     userlist: "{{ userlist|default([]) + [ item.value.name ] }}"
   with_dict: "{{ additional_users | default({}) }}"
+  loop_control:
+    label: "{{ item.value.name }}"
   tags: site-user
 
 - name: Add Ansible to the above userlist
@@ -26,12 +64,14 @@
     userlist: "{{ userlist|default([]) + [ ansible_user ] }}"
   tags: site-user
 
+# run_as_user's group gives read access to the code; the deploy user's
+# group gives write access. run_as_user must never join the deploy group.
 - name: Get list of groups to add to users
   set_fact:
-    grouplist: "{{ grouplist|default([]) + [ run_as_user ] }}"
+    grouplist: "{{ grouplist|default([]) + [ run_as_user ] + ([ deploy_user ] if deploy_user != run_as_user else []) }}"
   tags: site-user
 
-- name: Add Megaphone staff to the newly-created group
+- name: Add Megaphone staff to the newly-created groups
   user:
     name: "{{ item[0] }}"
     append: yes
@@ -40,22 +80,38 @@
   with_nested:
     - "{{ userlist }}"
     - "{{ grouplist }}"
+  # In check mode the deploy user isn't really created, so its group is missing.
+  ignore_errors: "{{ ansible_check_mode and item[1] == deploy_user and deploy_user != run_as_user }}"
   tags: site-user
 
+# The global .gitignore belongs to whoever runs git: the deploy user.
 - name: Place a global .gitignore file
   ansible.builtin.copy:
     src: files/.gitignore_global
-    dest: "/home/{{ run_as_user }}"
-    owner: "{{ run_as_user }}"
+    dest: "/home/{{ deploy_user }}"
+    owner: "{{ deploy_user }}"
+  ignore_errors: "{{ ansible_check_mode and deploy_user != run_as_user }}"
   when: env == 'Dev'
 
 - name: Enable the global .gitignore
   community.general.git_config:
     name: core.excludesFile
-    value: "/home/{{ run_as_user }}/.gitignore_global"
+    value: "/home/{{ deploy_user }}/.gitignore_global"
     scope: global
+  ignore_errors: "{{ ansible_check_mode and deploy_user != run_as_user }}"
   when: env == 'Dev'
-  become_user: "{{ run_as_user }}"
+  become_user: "{{ deploy_user }}"
+
+# Staff and the Ansible user run git in a repo the deploy user owns. Trust
+# it system-wide, rather than in each user's ~/.gitconfig.
+- name: Trust the site's git repo for all users
+  community.general.git_config:
+    name: safe.directory
+    value: "{{ gitroot }}"
+    scope: system
+    add_mode: add
+  when: deploy_user != run_as_user
+  tags: site-user
 
 - block:
   - name: Create the php-fpm pool directory
